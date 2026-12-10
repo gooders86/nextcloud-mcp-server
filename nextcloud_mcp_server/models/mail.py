@@ -247,6 +247,12 @@ class ListMessagesResponse(BaseResponse):
         "stop on an empty result"
     )
     has_more: bool = Field(False, description="Whether more messages may exist")
+    next_cursor: int | None = Field(
+        None,
+        description="Pass as cursor to read the next page: the sent date "
+        "(dateInt) of the last message Mail returned for this page, including "
+        "one left out by MAIL_SUBJECT_SCOPE",
+    )
     sync_status: ListSyncStatus | None = Field(
         None,
         description="How fresh the results are: synced (changes fetched from "

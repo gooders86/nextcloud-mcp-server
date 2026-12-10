@@ -1497,6 +1497,14 @@ async def _index_document_inner(
                 raise ValueError(
                     f"mail_message {doc_task.doc_id!r} returned an empty payload"
                 )
+            # MAIL_REDACT_FIELDS: mask before the text and the payload metadata
+            # are built, so redacted addresses never reach the index.
+            # search/context.py redacts the same way, keeping offsets aligned.
+            from nextcloud_mcp_server.server.mail_access import (  # noqa: PLC0415
+                redact as redact_mail,
+            )
+
+            message = redact_mail(message)
             content = build_mail_content(message)
 
             subject = message.get("subject") or ""

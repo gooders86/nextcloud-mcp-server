@@ -15,6 +15,7 @@ from typing import Any
 
 from dynaconf import Dynaconf, Validator
 
+from nextcloud_mcp_server.utils.mail_policy import MailPolicy
 from nextcloud_mcp_server.utils.parsing import parse_bool, split_csv
 
 logger = logging.getLogger(__name__)
@@ -610,6 +611,20 @@ _DEFAULTS: dict[str, Any] = {
     # set, the file tools only show files carrying one of these tags (directly
     # or through an ancestor folder), failing closed. Empty = feature off.
     "allowed_tags": "",
+    # Mail access policy (server/mail_access.py, docs/configuration.md "Mail
+    # access policy"). Each is off when empty; together they narrow what the
+    # Mail tools (and mail indexing) can reach, failing closed.
+    #   mail_allowed_accounts: comma-separated account ids or email addresses.
+    #   mail_mailbox_permissions: ``<mailbox>=<op>,<op>; ...`` rules; any
+    #     mailbox no rule matches is out of reach.
+    #   mail_subject_scope: comma-separated substrings; only messages whose
+    #     subject contains one of them are reachable.
+    #   mail_redact_fields: comma-separated envelope fields (from, to, cc, bcc,
+    #     preview) masked in every answer.
+    "mail_allowed_accounts": "",
+    "mail_mailbox_permissions": "",
+    "mail_subject_scope": "",
+    "mail_redact_fields": "",
     # Operator-level tool removal: comma-separated MCP tool names (or a TOML
     # list) unregistered at startup on both transports. Empty = feature off.
     # See server/disabled_tools.py.
@@ -1811,6 +1826,24 @@ class Settings:
     # one of these tags, directly or through an ancestor folder.
     allowed_tags: str = ""
 
+    # Mail access policy (server/mail_access.py). All empty = feature off.
+    # Parsed and validated in __post_init__ so a malformed rule fails at
+    # startup instead of denying every mail call at runtime.
+    mail_allowed_accounts: str = ""
+    mail_mailbox_permissions: str = ""
+    mail_subject_scope: str = ""
+    mail_redact_fields: str = ""
+
+    @property
+    def mail_policy(self) -> MailPolicy:
+        """The parsed mail access policy (raises ``MailPolicyError`` if malformed)."""
+        return MailPolicy.from_settings(
+            self.mail_allowed_accounts,
+            self.mail_mailbox_permissions,
+            self.mail_subject_scope,
+            self.mail_redact_fields,
+        )
+
     # MCP_DISABLED_TOOLS: tool names removed at startup (server/disabled_tools.py).
     # A string ("a, b") or, from TOML syntax, a list (["a", "b"]).
     mcp_disabled_tools: str | list[str] = ""
@@ -1885,6 +1918,10 @@ class Settings:
             logger.info("Using custom CA bundle: %s", self.nextcloud_ca_bundle)
 
         _warn_low_parse_mem_limit(self.document_parse_mem_limit_mb)
+
+        # Fail at startup on a malformed mail access policy (MailPolicyError is
+        # a ValueError) instead of refusing every mail call at runtime.
+        _ = self.mail_policy
 
         # Fail at startup, not on the first BM25 encode deep inside ingest.
         _ = self.bm25_language_list

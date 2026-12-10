@@ -2079,6 +2079,7 @@ viewer, Collectives pages (see *Collectives pages* above) and semantic search.
 `ALLOWED_TAGS` covers the same surface plus the sharing tools. Neither covers Notes (including a shared note read
 through WebDAV), Deck, Mail or Collectives attachments, Talk, Calendar,
 Contacts or other ID-based app tools: they do not go through file paths.
+Mail has its own access policy: see [Mail Access Policy](#mail-access-policy-optional).
 
 ### Allowlist mode (`ALLOWED_TAGS`)
 
@@ -2171,6 +2172,168 @@ Collectives tags.
 - **Cost.** Each file-tool call adds 2 requests per allowed tag (1 PROPFIND +
   1 REPORT), on top of the `EXCLUDED_TAGS` lookup.
 - **Not covered:** see *Scope* above.
+
+---
+
+## Mail Access Policy (Optional)
+
+By default the Mail tools reach every account, mailbox and message the
+Nextcloud user can. Four settings narrow that down. Each is optional, and they
+combine (a message has to pass all of them). With none set, the Mail tools
+behave exactly as before and make no extra requests.
+
+| Setting | Restricts |
+|---|---|
+| `MAIL_ALLOWED_ACCOUNTS` | which mail accounts are visible |
+| `MAIL_MAILBOX_PERMISSIONS` | which operations are allowed in which mailboxes |
+| `MAIL_SUBJECT_SCOPE` | which messages are visible, by subject |
+| `MAIL_REDACT_FIELDS` | which envelope fields are masked in results |
+
+The policy applies to every caller of this server, whatever OAuth scopes the
+caller holds. Scopes (`mail.read`, `mail.write`, `mail.send`, `mail.draft`)
+decide *which tools* a caller may use; this policy decides *what those tools
+may touch*. Use both: for example `mail.read` + `mail.draft` without
+`mail.send`, plus a policy that limits reading to the Drafts mailbox.
+
+### Setup
+
+```dotenv
+# Only this account (by account id or by its address, comma-separated)
+MAIL_ALLOWED_ACCOUNTS=me@example.org
+
+# Rules "<mailbox>=<operations>", separated by ";"
+MAIL_MAILBOX_PERMISSIONS=drafts=list,read,delete; inbox=list
+
+# Only messages whose subject contains one of these (comma-separated,
+# case-insensitive substring match)
+MAIL_SUBJECT_SCOPE=Berufsschule
+
+# Mask these fields in every result (from, to, cc, bcc, preview)
+MAIL_REDACT_FIELDS=to,cc,bcc
+```
+
+A malformed value stops the server at startup with an error naming the
+setting, rather than running with a policy different from the one intended.
+
+### `MAIL_ALLOWED_ACCOUNTS`
+
+A comma-separated list of account ids or account addresses (case-insensitive).
+Other accounts disappear from `nc_mail_list_accounts`, and every tool refuses
+them: listing their mailboxes, and sending or saving a draft from them.
+
+### `MAIL_MAILBOX_PERMISSIONS`
+
+A `;`-separated list of rules, each `<mailbox>=<operations>`:
+
+- **Mailbox selector.** One of:
+  - a role: `inbox`, `drafts`, `sent`, `trash`, `junk`, `archive` (optionally
+    written `role:drafts`). A mailbox has a role when its IMAP special-use
+    flag says so, when the account names it as that default folder in Mail's
+    account settings, or, for `inbox`, by the reserved name `INBOX`. Roles
+    work across languages and providers (a Drafts folder called `Entwürfe`
+    still matches `drafts`);
+  - `name:<IMAP name>`, an exact, case-sensitive IMAP mailbox name such as
+    `name:INBOX/Projects`;
+  - `*`, every mailbox.
+- **Operations.** A comma-separated list, or `*` for all of them:
+
+  | Operation | Tools |
+  |---|---|
+  | `list` | `nc_mail_list_messages`, and the mailbox showing up in `nc_mail_list_mailboxes` |
+  | `read` | `nc_mail_get_message`, `nc_mail_get_message_source`, `nc_mail_get_attachment`, `nc_mail_view_attachment`; and semantic search |
+  | `flag` | `nc_mail_set_flags` |
+  | `tag` | `nc_mail_set_tag`, `nc_mail_remove_tag` |
+  | `move` | `nc_mail_move_message` (needed in the source *and* the destination mailbox) |
+  | `delete` | `nc_mail_delete_message` |
+
+A mailbox gets the union of the operations of every rule that matches it. A
+mailbox no rule matches gets **no** operations: once this setting is set, it
+is an allowlist. `nc_mail_list_mailboxes` lists only mailboxes with at least
+one operation.
+
+Not covered by the mailbox rules: `nc_mail_send_message` and
+`nc_mail_save_draft` (they create a message rather than touch an existing one;
+`MAIL_ALLOWED_ACCOUNTS` still applies to them) and `nc_mail_create_tag`
+(tags belong to the account, not to a mailbox).
+
+### `MAIL_SUBJECT_SCOPE`
+
+A comma-separated list of strings. A message is visible only when its subject
+contains at least one of them (case-insensitive). Messages outside the scope
+are left out of listings and search results, and every tool that addresses
+one by id answers *access denied*.
+
+When the scope is a single word, `nc_mail_list_messages` also adds it to the
+Mail app's own filter as `subject:<word>`, so pages stay full. Otherwise (a
+phrase, several values, or a caller filter with `match:anyof`) messages are
+dropped from each page after the fact. A page can then hold fewer results than
+`limit`, or none, while `has_more` is still true: keep paging with
+`next_cursor` until `has_more` is false.
+
+Filtering after the fact has a cost: `has_more` and `next_cursor` describe
+the whole page, so a caller can tell that messages outside the scope exist and
+when they were sent (not what they say), and can test whether one of them
+matches a filter of its own. A single-word scope is applied by Mail itself and
+has neither leak.
+
+A subject is not a security boundary against whoever *writes* the mail: anyone
+can send a message with a matching subject. Combine the scope with a mailbox
+rule (for example `drafts` only) when that matters.
+
+### `MAIL_REDACT_FIELDS`
+
+A comma-separated list from `from`, `to`, `cc`, `bcc`, `preview`. Each address
+in a listed field is replaced by `{"label": "[redacted]", "email":
+"[redacted]"}`, so the number of recipients stays visible but not who they
+are. `preview` masks the preview snippet of listed messages. Redaction applies
+to listings, to `nc_mail_get_message`, and to the text indexed for semantic
+search and rebuilt for its context. While any address field is redacted,
+`nc_mail_get_message_source` is refused, since the raw headers would show the
+addresses, and `nc_mail_list_messages` refuses a `search_filter` that searches
+a redacted field (`to:`, `from:` and so on; `mentions:` while `to` or `cc` is
+redacted), since the results would reveal whether an address is there.
+
+Redaction hides fields from *results*. It does not stop a caller that may send
+or save drafts from writing an address into a new message.
+
+### Behaviour
+
+- **Checked first.** A tool checks the policy before the call that reads or
+  changes the object, using the message's cached envelope in Mail's database
+  (its mailbox and subject), without an IMAP round trip.
+- **Fails closed.** If the accounts, mailboxes or a message's envelope cannot
+  be read, the call is refused with *the mail access policy could not be
+  checked*, rather than let through unchecked.
+- **Unknown and denied look different on purpose.** A message id the user
+  does not have answers *not found*; a message outside the policy answers
+  *access denied*, without any of its content.
+- **Semantic search.** The scanner indexes only messages in allowed accounts,
+  in mailboxes with `read`, and inside the subject scope, and its sweep
+  removes messages that have left the policy from the index. Verify-on-read
+  withholds mail results outside the policy (and every mail result when the
+  policy cannot be resolved) without evicting them.
+- **Cost.** With an account or mailbox rule set, each Mail tool call adds one
+  request for the accounts and one per allowed account for its mailboxes; a
+  call that addresses a message by id adds one request for its envelope.
+
+### Example: an agent that writes drafts and tidies them up
+
+An agent that prepares mail about one subject for a person to review and
+send, may delete its own outdated drafts, and should never learn who the
+mail goes to:
+
+```dotenv
+MAIL_ALLOWED_ACCOUNTS=me@example.org
+MAIL_MAILBOX_PERMISSIONS=drafts=list,read,delete
+MAIL_SUBJECT_SCOPE=Berufsschule
+MAIL_REDACT_FIELDS=to,cc,bcc
+```
+
+Grant the caller `mail.read`, `mail.write` and `mail.draft`, but not
+`mail.send`. The agent can then list and read only its drafts about that
+subject, with the recipients masked, delete outdated ones, and save new
+drafts; it cannot see the inbox or sent mail, send anything, or use another
+account.
 
 ---
 

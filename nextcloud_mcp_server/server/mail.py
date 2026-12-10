@@ -43,6 +43,18 @@ from nextcloud_mcp_server.models.mail import (
     ViewMailAttachmentResponse,
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
+from nextcloud_mcp_server.server.mail_access import (
+    checked_scope,
+    current_policy,
+    in_subject_scope,
+    redact,
+    refuse_raw_source,
+    refuse_redacted_filter,
+    require_account,
+    require_mailbox,
+    require_message,
+    visible_accounts,
+)
 from nextcloud_mcp_server.utils.image_view import (
     DEFAULT_MAX_SIZE,
     MAX_SIZE,
@@ -222,7 +234,7 @@ async def nc_mail_list_accounts(ctx: Context) -> ListAccountsResponse:
     """List the user's configured mail accounts (requires mail.read scope)."""
     client = await get_client(ctx)
     try:
-        accounts_data = await client.mail.list_accounts()
+        accounts_data = visible_accounts(await client.mail.list_accounts())
         accounts = [MailAccount(**a) for a in accounts_data]
         return ListAccountsResponse(results=accounts, total_count=len(accounts))
     except RequestError as e:
@@ -246,11 +258,19 @@ async def nc_mail_list_mailboxes(
 
     Returns:
         ListMailboxesResponse with mailboxes. Use a mailbox's ``database_id``
-        with nc_mail_list_messages.
+        with nc_mail_list_messages. With ``MAIL_MAILBOX_PERMISSIONS`` set, only
+        the mailboxes it grants an operation in are listed.
     """
     client = await get_client(ctx)
+    await require_account(client.mail, account_id)
+    policy = current_policy()
+    scope = None
+    if policy.allowed_accounts or policy.mailbox_rules is not None:
+        scope = await checked_scope(client.mail, policy)
     try:
         mailboxes_data = await client.mail.get_mailboxes(account_id)
+        if scope is not None:
+            mailboxes_data = scope.visible_mailboxes(mailboxes_data)
         mailboxes = [MailMailbox(**m) for m in mailboxes_data]
         return ListMailboxesResponse(results=mailboxes, total_count=len(mailboxes))
     except RequestError as e:
@@ -302,8 +322,8 @@ async def nc_mail_list_messages(
 
     Args:
         mailbox_id: Numeric mailbox id (``database_id`` from nc_mail_list_mailboxes)
-        cursor: Pagination cursor: the ``date_int`` of the last message of the
-            previous page (its sent date, not a message id)
+        cursor: Pagination cursor: ``next_cursor`` from the previous page (the
+            sent date of its last message, not a message id)
         search_filter: Optional filter query — space-separated ``token:value``
             terms, ANDed together. Supported tokens:
 
@@ -336,9 +356,16 @@ async def nc_mail_list_messages(
         ListMessagesResponse with message summaries. ``has_more`` is a
         heuristic (true when exactly ``limit`` messages were returned), so it
         can be a false positive when a mailbox holds exactly ``limit``
-        messages. Page with ``cursor`` and stop on an empty result.
+        messages. Page by passing ``next_cursor`` as ``cursor``. With
+        ``MAIL_SUBJECT_SCOPE`` set, messages outside the scope are left out
+        of a page, so a page can hold fewer results (even none) while
+        ``has_more`` is true: keep paging with ``next_cursor`` until
+        ``has_more`` is false.
     """
     client = await get_client(ctx)
+    await require_mailbox(client.mail, mailbox_id, "list")
+    refuse_redacted_filter(search_filter)
+    search_filter = current_policy().list_search_filter(search_filter)
     # Clamp to the same window the client/OCS API enforce so the has_more
     # heuristic compares against the limit actually applied (a caller passing
     # limit<=0 otherwise gets a misleading count).
@@ -368,11 +395,16 @@ async def nc_mail_list_messages(
             messages_data, sync_status, notice = await _read_first_page_synced(
                 client, mailbox_id, read_page, budget, force_sync
             )
-        messages = [MailMessageSummary(**m) for m in messages_data]
+        # has_more and next_cursor describe the page Mail returned, before the
+        # subject scope drops entries from it, so paging never skips messages.
+        last_sent = messages_data[-1].get("dateInt") if messages_data else None
+        visible = [redact(m) for m in in_subject_scope(messages_data)]
+        messages = [MailMessageSummary(**m) for m in visible]
         return ListMessagesResponse(
             results=messages,
             total_count=len(messages),
-            has_more=len(messages) == effective_limit,
+            has_more=len(messages_data) == effective_limit,
+            next_cursor=last_sent if isinstance(last_sent, int) else None,
             sync_status=sync_status,
             notice=notice,
         )
@@ -511,6 +543,7 @@ async def nc_mail_get_message(message_id: int, ctx: Context) -> GetMessageRespon
         string id).
     """
     client = await get_client(ctx)
+    await require_message(client.mail, message_id, "read")
     try:
         message_data = await client.mail.get_message(message_id)
         # An empty payload (OCS data=null with a 200 meta) would make
@@ -518,7 +551,7 @@ async def nc_mail_get_message(message_id: int, ctx: Context) -> GetMessageRespon
         # not-found instead.
         if not message_data:
             raise MCPError(code=-1, message=f"Message {message_id} not found")
-        message = MailMessage(**message_data)
+        message = MailMessage(**redact(message_data))
         return GetMessageResponse(message=message)
     except RequestError as e:
         raise MCPError(
@@ -586,6 +619,7 @@ async def nc_mail_send_message(
         )
 
     client = await get_client(ctx)
+    await require_account(client.mail, account_id)
     try:
         body, is_html = await _compose_body(
             client, account_id, body, is_html, include_signature
@@ -688,6 +722,7 @@ async def nc_mail_save_draft(
     bcc_list = _recipient_dicts(bcc)
 
     client = await get_client(ctx)
+    await require_account(client.mail, account_id)
     try:
         body, is_html = await _compose_body(
             client, account_id, body, is_html, include_signature
@@ -747,6 +782,7 @@ async def nc_mail_get_attachment(
         message's attachment list before fetching.
     """
     client = await get_client(ctx)
+    await require_message(client.mail, message_id, "read")
     try:
         data = await client.mail.get_attachment(message_id, attachment_id)
         return GetAttachmentResponse(
@@ -822,6 +858,7 @@ async def nc_mail_view_attachment(
         the image you got means a higher ``max_size`` would show more detail).
     """
     client = await get_client(ctx)
+    await require_message(client.mail, message_id, "read")
     try:
         raw, mime, name = await client.mail.download_attachment(
             message_id, attachment_id
@@ -886,6 +923,8 @@ async def nc_mail_get_message_source(
         the Mail app returns no content for the message.
     """
     client = await get_client(ctx)
+    refuse_raw_source()
+    await require_message(client.mail, message_id, "read")
     with _mail_errors(f"getting source of message {message_id}"):
         source = await client.mail.get_message_raw(message_id)
     return GetMessageSourceResponse(message_id=message_id, source=source)
@@ -938,6 +977,7 @@ async def nc_mail_set_flags(
         )
 
     client = await get_client(ctx)
+    await require_message(client.mail, message_id, "flag")
     with _mail_errors(f"setting flags on message {message_id}"):
         await client.mail.set_flags(message_id, flags)
 
@@ -995,6 +1035,7 @@ async def nc_mail_set_tag(
         MailTagResponse with the assigned tag.
     """
     client = await get_client(ctx)
+    await require_message(client.mail, message_id, "tag")
     with _mail_errors(f"tagging message {message_id} with {tag!r}"):
         # Resolve through create-or-get: it yields the server's own
         # imapLabel, so we never have to re-derive the label encoding.
@@ -1018,6 +1059,7 @@ async def nc_mail_remove_tag(
         MailTagResponse with the removed tag.
     """
     client = await get_client(ctx)
+    await require_message(client.mail, message_id, "tag")
     with _mail_errors(f"removing tag {tag!r} from message {message_id}"):
         # Resolve the same way as tagging. For a name that has never been
         # used this creates an empty tag row before removing nothing from
@@ -1047,6 +1089,8 @@ async def nc_mail_move_message(
         id, which fails rather than repeating the move.
     """
     client = await get_client(ctx)
+    await require_message(client.mail, message_id, "move")
+    await require_mailbox(client.mail, destination_mailbox_id, "move")
     with _mail_errors(f"moving message {message_id}"):
         await client.mail.move_message(message_id, destination_mailbox_id)
     return MailActionResponse(
@@ -1074,6 +1118,7 @@ async def nc_mail_delete_message(message_id: int, ctx: Context) -> MailActionRes
         message under a new id, so retrying with the same id fails.
     """
     client = await get_client(ctx)
+    await require_message(client.mail, message_id, "delete")
     with _mail_errors(f"deleting message {message_id}"):
         await client.mail.delete_message(message_id)
     return MailActionResponse(message_id=message_id, message="Message deleted")

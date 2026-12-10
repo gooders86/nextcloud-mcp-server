@@ -43,6 +43,10 @@ contract.
 result outside the allowlist, or every file result when the allowlist lookup
 fails, is withheld without eviction (``_allowlist_withheld_files``).
 
+The mail access policy (``MAIL_ALLOWED_ACCOUNTS`` / ``MAIL_MAILBOX_PERMISSIONS``
+/ ``MAIL_SUBJECT_SCOPE``) is checked the same way after the verifiers: a mail
+result outside it is withheld without eviction (``_mail_policy_withheld``).
+
 Collectives pages take ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` inside
 ``_verify_collective_pages``, on the page path its listing reports and the
 page's Collectives tags: a denied page is dropped and its shared point set
@@ -853,6 +857,62 @@ async def _verify_mail_messages(
     return accessible
 
 
+async def _mail_policy_withheld(
+    client: NextcloudClientProtocol, results: list[SearchResult]
+) -> set[str]:
+    """doc_ids of the mail results the mail access policy does not permit.
+
+    Empty, with no request made, unless ``MAIL_ALLOWED_ACCOUNTS``,
+    ``MAIL_MAILBOX_PERMISSIONS`` or ``MAIL_SUBJECT_SCOPE`` is set. A result
+    needs ``read`` in its mailbox (from the ``mailbox_id`` the processor stored)
+    and a title (the subject) inside the subject scope. Fails closed: if the
+    accounts and mailboxes cannot be resolved, every mail result is withheld,
+    as is one without a usable ``mailbox_id``. Withheld, not evicted: the
+    scanner's sweep drops messages that left the policy from the index.
+    """
+    # Lazy import: server.mail_access imports the MCP SDK and config.
+    from nextcloud_mcp_server.server.mail_access import (  # noqa: PLC0415
+        current_policy,
+        resolve_scope,
+    )
+
+    policy = current_policy()
+    if not policy.restricts_access:
+        return set()
+    mail_results = [r for r in results if r.doc_type == "mail_message"]
+    if not mail_results:
+        return set()
+
+    scope = None
+    if policy.allowed_accounts or policy.mailbox_rules is not None:
+        try:
+            scope = await resolve_scope(client.mail, policy)
+        except Exception as e:
+            logger.warning(
+                "Mail access policy could not be resolved (%s); withholding all "
+                "%d mail result(s)",
+                e,
+                len(mail_results),
+            )
+            return {r.id for r in mail_results}
+
+    withheld: set[str] = set()
+    for r in mail_results:
+        if not policy.subject_in_scope(r.title):
+            withheld.add(r.id)
+            continue
+        if scope is None:
+            continue
+        mailbox_id = (r.metadata or {}).get("mailbox_id")
+        try:
+            mailbox_int = int(mailbox_id) if mailbox_id is not None else None
+        except (TypeError, ValueError):
+            mailbox_int = None
+        if mailbox_int is None or not scope.allows(mailbox_int, "read"):
+            withheld.add(r.id)
+    return withheld
+
+
 async def _allowlist_withheld_files(
     client: NextcloudClientProtocol, results: list[SearchResult]
 ) -> set[str]:
@@ -1115,6 +1175,16 @@ async def verify_search_results(
     withheld = await _allowlist_withheld_files(client, kept)
     if withheld:
         kept = [r for r in kept if not (r.doc_type == "file" and r.id in withheld)]
+
+    # Mail access policy: withhold mail results outside it, likewise without
+    # eviction (a lookup failure must not wipe the index).
+    mail_withheld = await _mail_policy_withheld(client, kept)
+    if mail_withheld:
+        kept = [
+            r
+            for r in kept
+            if not (r.doc_type == "mail_message" and r.id in mail_withheld)
+        ]
 
     # Lazy eviction.
     #

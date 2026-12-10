@@ -37,6 +37,16 @@ does not grant sending, and `mail.send` does not grant saving drafts. Granting
 `mail.read` + `mail.draft` while withholding `mail.send` lets an agent read mail
 and prepare replies that a person reviews and sends.
 
+### Access policy
+
+Independent of the scopes, the server can restrict which accounts, mailboxes
+and messages the Mail tools may touch, and mask address fields in what they
+return: `MAIL_ALLOWED_ACCOUNTS`, `MAIL_MAILBOX_PERMISSIONS`,
+`MAIL_SUBJECT_SCOPE` and `MAIL_REDACT_FIELDS`. For example, an agent can be
+limited to listing, reading and deleting its own drafts about one subject,
+without ever seeing who they are addressed to. See
+[configuration.md](configuration.md#mail-access-policy-optional).
+
 ### Recipients
 
 `to`, `cc` and `bcc` on `nc_mail_send_message` and `nc_mail_save_draft` are

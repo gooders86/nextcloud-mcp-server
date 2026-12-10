@@ -966,7 +966,13 @@ async def fetch_document_text(
             # expansion, mirroring the processor's index-time guard.
             if not message:
                 return None
-            return build_mail_content(message)
+            # Same MAIL_REDACT_FIELDS masking as the processor, so the rebuilt
+            # text (and its chunk offsets) match what was indexed.
+            from nextcloud_mcp_server.server.mail_access import (  # noqa: PLC0415
+                redact as redact_mail,
+            )
+
+            return build_mail_content(redact_mail(message))
         else:
             logger.warning("Unsupported doc_type for context expansion: %s", doc_type)
             return None

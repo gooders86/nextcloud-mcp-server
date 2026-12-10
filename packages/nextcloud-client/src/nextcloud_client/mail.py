@@ -504,6 +504,24 @@ class MailClient(BaseNextcloudClient):
         data = await self._ocs_get(f"/message/{message_id}")
         return data if isinstance(data, dict) else {}
 
+    async def get_envelope(self, message_id: int) -> dict[str, Any]:
+        """Get a message's cached envelope, without fetching its body.
+
+        Uses ``GET /index.php/apps/mail/api/messages/{id}`` (``messages#show``),
+        which reads Mail's database cache: no IMAP round trip, unlike
+        :meth:`get_message`. The envelope has the same shape as an entry of
+        :meth:`list_messages` (``databaseId``, ``mailboxId``, ``subject``,
+        ``from``/``to``/``cc``/``bcc``, ``flags``, ...).
+
+        Args:
+            message_id: The message database ID.
+
+        Returns:
+            The envelope dict, or ``{}`` if the response is not an object.
+        """
+        data = await self._api_get(f"/messages/{message_id}")
+        return data if isinstance(data, dict) else {}
+
     async def download_attachment(
         self, message_id: int, attachment_id: str
     ) -> tuple[bytes, str, str]:

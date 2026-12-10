@@ -40,6 +40,9 @@ from nextcloud_mcp_server.observability.metrics import (
     record_vector_sync_scan,
 )
 from nextcloud_mcp_server.observability.tracing import trace_operation
+from nextcloud_mcp_server.server.mail_access import (
+    current_policy as current_mail_policy,
+)
 from nextcloud_mcp_server.server.tag_exclusion import (
     file_access_policy,
     get_excluded_file_paths,
@@ -2469,6 +2472,11 @@ async def scan_mail_messages(
     # already indexed. The caller logs and moves on to the next source.
     index_filter = await mail_index_filter(nc_client.mail)
 
+    # Mail access policy (MAIL_ALLOWED_ACCOUNTS / MAIL_MAILBOX_PERMISSIONS /
+    # MAIL_SUBJECT_SCOPE): only what the Mail tools may read is indexed. What
+    # falls outside contributes no ids, so the deletion pass below evicts it.
+    mail_policy = current_mail_policy()
+
     # Enumerate accounts → mailboxes → the index window per mailbox.
     accounts = await nc_client.mail.list_accounts()
     nextcloud_message_ids: set[str] = set()
@@ -2481,7 +2489,7 @@ async def scan_mail_messages(
 
     for account in accounts:
         account_id = account.get("id")
-        if account_id is None:
+        if account_id is None or not mail_policy.account_allowed(account):
             continue
         try:
             mailboxes = await nc_client.mail.get_mailboxes(account_id)
@@ -2498,6 +2506,8 @@ async def scan_mail_messages(
         for mailbox in mailboxes:
             mailbox_id = mailbox.get("databaseId")
             if mailbox_id is None:
+                continue
+            if "read" not in mail_policy.mailbox_operations(mailbox, account):
                 continue
             try:
                 messages = await list_index_window(
@@ -2545,6 +2555,8 @@ async def scan_mail_messages(
             for message in messages:
                 msg_db_id = message.get("databaseId")
                 if msg_db_id is None:
+                    continue
+                if not mail_policy.subject_in_scope(message.get("subject")):
                     continue
                 doc_id = str(msg_db_id)
                 nextcloud_message_ids.add(doc_id)
