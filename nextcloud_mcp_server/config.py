@@ -1248,6 +1248,34 @@ def get_document_processor_config() -> dict[str, Any]:
     return config
 
 
+_MAIL_POLICY_FIELDS = (
+    "mail_allowed_accounts",
+    "mail_mailbox_permissions",
+    "mail_subject_scope",
+    "mail_redact_fields",
+)
+
+
+def _setting_text(field: str, value: Any) -> str:
+    """A text setting as written, though dynaconf typed it.
+
+    Dynaconf TOML-parses env values, so ``1`` becomes an int and ``1.10`` the
+    float 1.1. When the env var is set and the value is no longer a string,
+    its raw text is the truth; a typed value from a settings file is turned
+    back into text (a list joined with commas).
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    raw = os.environ.get(field.upper())
+    if raw:
+        return raw
+    if isinstance(value, (list, tuple)):
+        return ",".join(str(item) for item in value)
+    return str(value)
+
+
 @dataclass
 class Settings:
     """Application settings from environment variables."""
@@ -1918,6 +1946,12 @@ class Settings:
             logger.info("Using custom CA bundle: %s", self.nextcloud_ca_bundle)
 
         _warn_low_parse_mem_limit(self.document_parse_mem_limit_mb)
+
+        # Dynaconf parses env values as TOML, so MAIL_ALLOWED_ACCOUNTS=1 arrives
+        # as an int (a numeric subject scope likewise). The policy settings are
+        # text: read them back as the operator wrote them.
+        for name in _MAIL_POLICY_FIELDS:
+            setattr(self, name, _setting_text(name, getattr(self, name)))
 
         # Fail at startup on a malformed mail access policy (MailPolicyError is
         # a ValueError) instead of refusing every mail call at runtime.
