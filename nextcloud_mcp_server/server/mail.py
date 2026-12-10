@@ -302,7 +302,8 @@ async def nc_mail_list_messages(
 
     Args:
         mailbox_id: Numeric mailbox id (``database_id`` from nc_mail_list_mailboxes)
-        cursor: Pagination cursor from a prior page
+        cursor: Pagination cursor: the ``date_int`` of the last message of the
+            previous page (its sent date, not a message id)
         search_filter: Optional filter query — space-separated ``token:value``
             terms, ANDed together. Supported tokens:
 

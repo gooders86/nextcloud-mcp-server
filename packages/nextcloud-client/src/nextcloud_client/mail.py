@@ -340,8 +340,9 @@ class MailClient(BaseNextcloudClient):
 
         Args:
             mailbox_id: The mailbox database ID.
-            cursor: Pagination cursor (the ``databaseId`` of the last message
-                    from the previous page).
+            cursor: Pagination cursor: the sent date (``dateInt``, Unix
+                    seconds) of the last message of the previous page. Mail
+                    returns the messages sent before it (``sent_at < cursor``).
             search_filter: Optional search/filter string. ISO ``start:``/
                     ``end:`` values are converted to Unix seconds.
             limit: Max messages to return (clamped to 1‑100).
