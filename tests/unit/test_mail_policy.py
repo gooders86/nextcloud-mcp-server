@@ -249,3 +249,54 @@ def test_filter_terms_on_redacted_fields_are_reported():
     assert policy.redacted_filter_terms(None) == []
     assert _policy(redact_fields="from").redacted_filter_terms("mentions:true") == []
     assert _policy(redact_fields="preview").redacted_filter_terms("to:a") == []
+
+
+@pytest.mark.parametrize(
+    ("env", "field", "expected"),
+    [
+        ({"MAIL_ALLOWED_ACCOUNTS": "1"}, "mail_allowed_accounts", "1"),
+        ({"MAIL_ALLOWED_ACCOUNTS": "1, 2"}, "mail_allowed_accounts", "1, 2"),
+        ({"MAIL_SUBJECT_SCOPE": "2026"}, "mail_subject_scope", "2026"),
+        ({"MAIL_SUBJECT_SCOPE": "1.10"}, "mail_subject_scope", "1.10"),
+        ({"MAIL_SUBJECT_SCOPE": "true"}, "mail_subject_scope", "true"),
+        (
+            {"MAIL_MAILBOX_PERMISSIONS": "drafts=list"},
+            "mail_mailbox_permissions",
+            "drafts=list",
+        ),
+        ({"MAIL_REDACT_FIELDS": "to,cc,bcc"}, "mail_redact_fields", "to,cc,bcc"),
+    ],
+)
+def test_policy_settings_from_env_stay_text(monkeypatch, env, field, expected):
+    """Dynaconf types env values (``1`` -> int); the policy needs the text."""
+    from nextcloud_mcp_server.config import _build_settings, _reload_config
+
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    _reload_config()
+    _build_settings.cache_clear()
+    try:
+        settings = _build_settings()
+        assert getattr(settings, field) == expected
+        assert settings.mail_policy.active
+    finally:
+        for key in env:
+            monkeypatch.delenv(key)
+        _reload_config()
+        _build_settings.cache_clear()
+
+
+def test_single_account_id_from_env_is_allowed(monkeypatch):
+    from nextcloud_mcp_server.config import _build_settings, _reload_config
+
+    monkeypatch.setenv("MAIL_ALLOWED_ACCOUNTS", "1")
+    _reload_config()
+    _build_settings.cache_clear()
+    try:
+        policy = _build_settings().mail_policy
+        assert policy.account_allowed({"id": 1, "emailAddress": "a@example.org"})
+        assert not policy.account_allowed({"id": 2, "emailAddress": "b@example.org"})
+    finally:
+        monkeypatch.delenv("MAIL_ALLOWED_ACCOUNTS")
+        _reload_config()
+        _build_settings.cache_clear()
