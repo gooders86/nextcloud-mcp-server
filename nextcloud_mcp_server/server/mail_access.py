@@ -25,7 +25,7 @@ from mcp.shared.exceptions import MCPError
 from nextcloud_client.mail import MailClient
 
 from nextcloud_mcp_server.config import get_settings
-from nextcloud_mcp_server.utils.mail_policy import MailPolicy
+from nextcloud_mcp_server.utils.mail_policy import MailPolicy, mailbox_has_role
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +143,64 @@ async def require_mailbox(
     return scope
 
 
+async def fetch_envelope(mail: MailClient, message_id: int) -> dict[str, Any]:
+    """The cached envelope of *message_id* (its mailbox and subject).
+
+    Mail answers 403 for an id it cannot find for this user and 404 for a
+    missing route target; both read as *not found*. Any other failure means
+    the check cannot be made, so the call is refused.
+    """
+    try:
+        envelope = await mail.get_envelope(message_id)
+    except HTTPStatusError as e:
+        if e.response.status_code in (403, 404):
+            raise MCPError(code=-1, message=f"Message {message_id} not found") from e
+        logger.warning("Envelope lookup for the mail policy failed: %s", e)
+        raise policy_unavailable(e) from e
+    except RequestError as e:
+        logger.warning("Envelope lookup for the mail policy failed: %s", e)
+        raise policy_unavailable(e) from e
+    if not envelope:
+        raise MCPError(code=-1, message=f"Message {message_id} not found")
+    return envelope
+
+
+async def drafts_mailboxes(
+    mail: MailClient, account_id: int | None = None
+) -> dict[int, int]:
+    """Drafts mailbox id -> account id, over the accounts the policy allows.
+
+    A mailbox is a drafts mailbox by its special-use flag or because the
+    account names it as its drafts folder (see ``mailbox_has_role``). With
+    *account_id*, only that account (refused when the policy hides it).
+    """
+    policy = current_policy()
+    try:
+        accounts = [a for a in await mail.list_accounts() if policy.account_allowed(a)]
+        if account_id is not None:
+            accounts = [a for a in accounts if a.get("id") == account_id]
+            if not accounts:
+                raise access_denied(f"mail account {account_id}")
+        found: dict[int, int] = {}
+        for account in accounts:
+            for mailbox in await mail.get_mailboxes(account["id"]):
+                if mailbox_has_role(mailbox, account, "drafts"):
+                    found[mailbox["databaseId"]] = account["id"]
+    except (HTTPStatusError, RequestError) as e:
+        logger.warning("Drafts mailbox lookup failed: %s", e)
+        raise MCPError(
+            code=-1, message=f"Could not look up the drafts mailbox: {e}"
+        ) from e
+    return found
+
+
+async def require_draft(mail: MailClient, message_id: int) -> None:
+    """Refuse unless *message_id* sits in a drafts mailbox of an allowed account."""
+    envelope = await fetch_envelope(mail, message_id)
+    if envelope.get("mailboxId") not in await drafts_mailboxes(mail):
+        raise access_denied(f"message {message_id} is not a draft")
+
+
 async def require_message(
     mail: MailClient, message_id: int, operation: str
 ) -> dict[str, Any] | None:
@@ -155,20 +213,7 @@ async def require_message(
     policy = current_policy()
     if not policy.restricts_access:
         return None
-    try:
-        envelope = await mail.get_envelope(message_id)
-    except HTTPStatusError as e:
-        # Mail answers 403 for an id it cannot find for this user and 404 for
-        # a missing route target; neither tells us the mailbox, so refuse.
-        if e.response.status_code in (403, 404):
-            raise MCPError(code=-1, message=f"Message {message_id} not found") from e
-        logger.warning("Envelope lookup for the mail policy failed: %s", e)
-        raise policy_unavailable(e) from e
-    except RequestError as e:
-        logger.warning("Envelope lookup for the mail policy failed: %s", e)
-        raise policy_unavailable(e) from e
-    if not envelope:
-        raise MCPError(code=-1, message=f"Message {message_id} not found")
+    envelope = await fetch_envelope(mail, message_id)
 
     if _restricts_mailboxes(policy):
         scope = await checked_scope(mail, policy)
