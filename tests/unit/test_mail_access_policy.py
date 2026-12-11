@@ -378,3 +378,88 @@ async def test_creating_a_tag_is_not_restricted(tools, mail, use_policy):
     }
     await tools["nc_mail_create_tag"].fn("x", _ctx())
     mail.ensure_tag.assert_awaited_once()
+
+
+# --- draft-only tools --------------------------------------------------------------
+
+
+async def test_drafts_list_finds_the_drafts_mailbox(tools, mail, use_policy):
+    use_policy()
+    mail.list_messages.return_value = [
+        {"databaseId": 1, "subject": "Berufsschule Fr", "dateInt": 5}
+    ]
+    result = await tools["nc_mail_drafts_list"].fn(1, _ctx())
+    assert mail.list_messages.await_args.args[0] == 42
+    assert [m.database_id for m in result.results] == [1]
+
+
+async def test_drafts_list_follows_the_policy(tools, mail, use_policy):
+    use_policy(**DRAFTS_ONLY)
+    mail.list_messages.return_value = [
+        {
+            "databaseId": 1,
+            "subject": "Berufsschule Fr",
+            "dateInt": 5,
+            "to": [{"email": "boss@example.org"}],
+        },
+        {"databaseId": 2, "subject": "Privat", "dateInt": 4},
+    ]
+    result = await tools["nc_mail_drafts_list"].fn(1, _ctx())
+    assert [m.database_id for m in result.results] == [1]
+    assert result.results[0].to[0].email == REDACTED
+    with pytest.raises(MCPError, match="Access denied"):
+        await tools["nc_mail_drafts_list"].fn(2, _ctx())
+
+
+async def test_drafts_list_without_a_drafts_mailbox(tools, mail, use_policy):
+    use_policy()
+    with pytest.raises(MCPError, match="no drafts mailbox"):
+        await tools["nc_mail_drafts_list"].fn(2, _ctx())
+    mail.list_messages.assert_not_awaited()
+
+
+@pytest.mark.parametrize("policy", [{}, DRAFTS_ONLY])
+@pytest.mark.parametrize(
+    ("tool_name", "client_method"),
+    [
+        ("nc_mail_drafts_read", "get_message"),
+        ("nc_mail_drafts_delete", "delete_message"),
+    ],
+)
+async def test_draft_tools_refuse_other_mailboxes(
+    tools, mail, use_policy, policy, tool_name, client_method
+):
+    """Even without any policy, the draft tools touch drafts only."""
+    use_policy(**policy)
+    for mailbox_id in (10, 7, 100):
+        mail.get_envelope.return_value = _envelope(5, mailbox_id, "Berufsschule")
+        with pytest.raises(MCPError, match="Access denied"):
+            await tools[tool_name].fn(5, _ctx())
+    getattr(mail, client_method).assert_not_awaited()
+
+
+async def test_draft_tools_work_on_a_granted_draft(tools, mail, use_policy):
+    use_policy(**DRAFTS_ONLY)
+    mail.get_envelope.return_value = _envelope(5, 42, "Berufsschule Fr")
+    mail.get_message.return_value = {
+        "id": 5,
+        "subject": "Berufsschule Fr",
+        "body": "Text",
+        "to": [{"email": "boss@example.org"}],
+    }
+    result = await tools["nc_mail_drafts_read"].fn(5, _ctx())
+    assert result.message.body == "Text"
+    assert result.message.to[0].email == REDACTED
+
+    await tools["nc_mail_drafts_delete"].fn(5, _ctx())
+    mail.delete_message.assert_awaited_once_with(5)
+
+
+async def test_draft_tools_still_apply_the_subject_scope(tools, mail, use_policy):
+    use_policy(**DRAFTS_ONLY)
+    mail.get_envelope.return_value = _envelope(5, 42, "Gehaltsabrechnung")
+    for tool_name in ("nc_mail_drafts_read", "nc_mail_drafts_delete"):
+        with pytest.raises(MCPError, match="Access denied"):
+            await tools[tool_name].fn(5, _ctx())
+    mail.get_message.assert_not_awaited()
+    mail.delete_message.assert_not_awaited()

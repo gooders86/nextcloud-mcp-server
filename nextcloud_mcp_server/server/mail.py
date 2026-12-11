@@ -46,11 +46,13 @@ from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.server.mail_access import (
     checked_scope,
     current_policy,
+    drafts_mailboxes,
     in_subject_scope,
     redact,
     refuse_raw_source,
     refuse_redacted_filter,
     require_account,
+    require_draft,
     require_mailbox,
     require_message,
     visible_accounts,
@@ -1124,6 +1126,74 @@ async def nc_mail_delete_message(message_id: int, ctx: Context) -> MailActionRes
     return MailActionResponse(message_id=message_id, message="Message deleted")
 
 
+@require_scopes("mail.read")
+@instrument_tool
+async def nc_mail_drafts_list(
+    account_id: int,
+    ctx: Context,
+    cursor: int | None = None,
+    limit: int = 20,
+) -> ListMessagesResponse:
+    """List the drafts of a mail account, newest first (requires mail.read scope).
+
+    Finds the account's drafts mailbox itself, so no mailbox id is needed.
+    Same result as nc_mail_list_messages on that mailbox, and the same mail
+    access policy applies (MAIL_SUBJECT_SCOPE, MAIL_REDACT_FIELDS, ...).
+
+    Args:
+        account_id: Mail account ID (from nc_mail_list_accounts)
+        cursor: ``next_cursor`` from the previous page
+        limit: Maximum number of drafts per page
+
+    Returns:
+        ListMessagesResponse with the draft envelopes (``database_id`` is the
+        id for nc_mail_drafts_read and nc_mail_drafts_delete).
+    """
+    client = await get_client(ctx)
+    found = await drafts_mailboxes(client.mail, account_id)
+    if not found:
+        raise MCPError(
+            code=-1, message=f"Mail account {account_id} has no drafts mailbox"
+        )
+    mailbox_id = min(found)
+    return await nc_mail_list_messages(
+        mailbox_id, ctx, cursor=cursor, limit=limit, sync=True
+    )
+
+
+@require_scopes("mail.read")
+@instrument_tool
+async def nc_mail_drafts_read(message_id: int, ctx: Context) -> GetMessageResponse:
+    """Read one draft, with its body (requires mail.read scope).
+
+    Refuses any message that is not in a drafts mailbox. The mail access
+    policy applies as for nc_mail_get_message.
+
+    Args:
+        message_id: Draft id (``database_id`` from nc_mail_drafts_list)
+    """
+    client = await get_client(ctx)
+    await require_draft(client.mail, message_id)
+    return await nc_mail_get_message(message_id, ctx)
+
+
+@require_scopes("mail.write")
+@instrument_tool
+async def nc_mail_drafts_delete(message_id: int, ctx: Context) -> MailActionResponse:
+    """Delete one draft (requires mail.write scope).
+
+    Refuses any message that is not in a drafts mailbox. The Mail app moves
+    the draft to the account's trash mailbox, from where it can be restored.
+    The mail access policy applies as for nc_mail_delete_message.
+
+    Args:
+        message_id: Draft id (``database_id`` from nc_mail_drafts_list)
+    """
+    client = await get_client(ctx)
+    await require_draft(client.mail, message_id)
+    return await nc_mail_delete_message(message_id, ctx)
+
+
 def configure_mail_tools(mcp: MCPServer):
     """Configure Mail app MCP tools (read, send, drafts, flags, tags, move, delete)."""
 
@@ -1241,3 +1311,23 @@ def configure_mail_tools(mcp: MCPServer):
             open_world_hint=True,
         ),
     )(nc_mail_delete_message)
+
+    # Draft-only tools: the same operations, limited to drafts mailboxes.
+    mcp.tool(
+        title="List Mail Drafts",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )(nc_mail_drafts_list)
+
+    mcp.tool(
+        title="Read Mail Draft",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )(nc_mail_drafts_read)
+
+    mcp.tool(
+        title="Delete Mail Draft",
+        annotations=ToolAnnotations(
+            destructive_hint=True,  # moves the draft to trash
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
+    )(nc_mail_drafts_delete)
