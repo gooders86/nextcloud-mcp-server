@@ -55,6 +55,7 @@ from nextcloud_mcp_server.server.mail_access import (
     require_draft,
     require_mailbox,
     require_message,
+    require_subject,
     visible_accounts,
 )
 from nextcloud_mcp_server.utils.image_view import (
@@ -620,6 +621,7 @@ async def nc_mail_send_message(
             message="No recipients: to, cc and bcc are all empty. Nothing was sent.",
         )
 
+    require_subject(subject)
     client = await get_client(ctx)
     await require_account(client.mail, account_id)
     try:
@@ -723,6 +725,7 @@ async def nc_mail_save_draft(
     cc_list = _recipient_dicts(cc)
     bcc_list = _recipient_dicts(bcc)
 
+    require_subject(subject)
     client = await get_client(ctx)
     await require_account(client.mail, account_id)
     try:
