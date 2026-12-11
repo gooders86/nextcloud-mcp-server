@@ -252,6 +252,16 @@ def refuse_redacted_filter(search_filter: str | None) -> None:
         )
 
 
+def require_subject(subject: str) -> None:
+    """Refuse writing a message whose subject is outside MAIL_SUBJECT_SCOPE.
+
+    Without the check, a caller limited to one subject could still write
+    drafts (or send mail) about anything; it just could not read them back.
+    """
+    if not current_policy().subject_in_scope(subject):
+        raise access_denied("this subject (MAIL_SUBJECT_SCOPE)")
+
+
 def refuse_raw_source() -> None:
     """Refuse a raw RFC 2822 source while header fields are redacted."""
     if current_policy().hides_headers:

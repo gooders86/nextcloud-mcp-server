@@ -2276,6 +2276,9 @@ when they were sent (not what they say), and can test whether one of them
 matches a filter of its own. A single-word scope is applied by Mail itself and
 has neither leak.
 
+The scope also limits writing: `nc_mail_save_draft` and `nc_mail_send_message`
+refuse a subject outside it, so a caller cannot create mail it may not read.
+
 A subject is not a security boundary against whoever *writes* the mail: anyone
 can send a message with a matching subject. Combine the scope with a mailbox
 rule (for example `drafts` only) when that matters.

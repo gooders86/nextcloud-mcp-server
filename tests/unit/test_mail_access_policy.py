@@ -463,3 +463,28 @@ async def test_draft_tools_still_apply_the_subject_scope(tools, mail, use_policy
             await tools[tool_name].fn(5, _ctx())
     mail.get_message.assert_not_awaited()
     mail.delete_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("tool_name", ["nc_mail_save_draft", "nc_mail_send_message"])
+async def test_writing_outside_the_subject_scope_is_refused(
+    tools, mail, use_policy, tool_name
+):
+    use_policy(**DRAFTS_ONLY)
+    to = [MailRecipient(email="boss@example.org")]
+    with pytest.raises(MCPError, match="MAIL_SUBJECT_SCOPE"):
+        await tools[tool_name].fn(1, to, "Privat", "body", _ctx())
+    mail.save_draft.assert_not_awaited()
+    mail.send_message.assert_not_awaited()
+    mail.list_accounts.assert_not_awaited()
+
+
+async def test_writing_without_a_subject_scope_is_unrestricted(tools, mail, use_policy):
+    use_policy()
+    mail.save_draft.return_value = {
+        "draft": {"id": 9, "accountId": 1, "subject": "Privat"},
+        "response": {"status": "success", "data": "Message moved to IMAP"},
+    }
+    result = await tools["nc_mail_save_draft"].fn(
+        1, [], "Privat", "body", _ctx(), include_signature=False
+    )
+    assert result.success is True
