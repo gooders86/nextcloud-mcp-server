@@ -474,6 +474,30 @@ async def test_caldav_discovery_failure_retries_on_next_call(mocker):
     ]
 
 
+async def test_caldav_outage_during_discovery_is_not_cached(mocker):
+    """An outage leaves the principal at the DAV root; "dav" is no user id."""
+    client, dav_client = _calendar_client_with_principal(mocker, "alice_1234")
+    principal = dav_client.get_principal.return_value
+    dav_client.get_principal.side_effect = [
+        SimpleNamespace(url="https://cloud.example.org/remote.php/dav/"),
+        principal,
+    ]
+    dav_client.propfind.side_effect = [
+        mocker.Mock(raw="<html><body>Bad gateway</body></html>"),
+        mocker.Mock(raw=_calendar_multistatus("alice_1234")),
+    ]
+
+    with pytest.raises(caldav_error.PropfindError):
+        await client.list_calendars()
+    second = await client.list_calendars()
+
+    assert [calendar["name"] for calendar in second] == ["personal"]
+    assert [call.args[0] for call in dav_client.propfind.await_args_list] == [
+        "https://cloud.example.org/remote.php/dav/calendars/alice/",
+        "https://cloud.example.org/remote.php/dav/calendars/alice_1234/",
+    ]
+
+
 async def test_caldav_create_calendar_uses_discovered_home_url(mocker):
     client, dav_client = _calendar_client_with_principal(mocker, "alice_1234")
     dav_client.mkcalendar = mocker.AsyncMock(return_value=SimpleNamespace(status=201))
