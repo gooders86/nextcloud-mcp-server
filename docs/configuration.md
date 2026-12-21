@@ -2290,7 +2290,10 @@ in a listed field is replaced by `{"label": "[redacted]", "email":
 "[redacted]"}`, so the number of recipients stays visible but not who they
 are. `preview` masks the preview snippet of listed messages. Redaction applies
 to listings, to `nc_mail_get_message`, and to the text indexed for semantic
-search and rebuilt for its context. While any address field is redacted,
+search and rebuilt for its context. `from` also masks the signature in a
+message body, since it names the sender again: the part below a `-- ` line, and
+HTML elements whose class names a signature, as Nextcloud Mail writes them. A
+name or address typed as ordinary text stays visible. While any address field is redacted,
 `nc_mail_get_message_source` is refused, since the raw headers would show the
 addresses, and `nc_mail_list_messages` refuses a `search_filter` that searches
 a redacted field (`to:`, `from:` and so on; `mentions:` while `to` or `cc` is
