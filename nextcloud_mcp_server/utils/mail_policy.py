@@ -23,7 +23,8 @@ the Mail tools behave exactly as before.
 ``MAIL_REDACT_FIELDS``
     Comma-separated envelope fields (``from``, ``to``, ``cc``, ``bcc``,
     ``preview``) replaced by ``[redacted]`` in every answer. An address list
-    keeps its length, so "is a recipient set?" stays answerable.
+    keeps its length, so "is a recipient set?" stays answerable. ``from`` also
+    masks the signature in a message body, which names the sender again.
 
 This module holds only the pure logic, so ``config.py`` can validate the
 settings at startup without importing the server. Enforcement against the Mail
@@ -36,9 +37,13 @@ whose credentials the server uses.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
+
+import lxml.html  # type: ignore[import-untyped]
+from lxml.etree import LxmlError  # type: ignore[import-untyped]  # ty: ignore[import-not-found]
 
 from nextcloud_mcp_server.utils.parsing import split_csv
 
@@ -324,7 +329,8 @@ class MailPolicy:
         """Return a copy of an envelope or message dict with fields masked.
 
         Address lists keep their length, each entry replaced by a placeholder.
-        ``preview`` covers Mail's ``previewText`` and ``summary``.
+        ``preview`` covers Mail's ``previewText`` and ``summary``. ``from``
+        covers the signature in the body (see :func:`redact_signature`).
         """
         if not self.redact_fields:
             return dict(data)
@@ -332,6 +338,8 @@ class MailPolicy:
         for name in _ADDRESS_FIELDS:
             if name in self.redact_fields and name in out:
                 out[name] = _redact_addresses(out[name])
+        if "from" in self.redact_fields and isinstance(out.get("body"), str):
+            out["body"] = redact_signature(out["body"])
         if "preview" in self.redact_fields:
             for key in ("previewText", "summary"):
                 if out.get(key):
@@ -343,3 +351,40 @@ def _redact_addresses(addresses: object) -> list[dict[str, str]]:
     if not isinstance(addresses, Iterable) or isinstance(addresses, (str, bytes)):
         return []
     return [{"label": REDACTED, "email": REDACTED} for _ in addresses]
+
+
+# The RFC 3676 separator on a line of its own; everything below is signature.
+_SIGNATURE_SEPARATOR = re.compile(r"^-- ?\r?$", re.MULTILINE)
+
+
+def redact_signature(body: str) -> str:
+    """Return *body* with its signature replaced by a placeholder.
+
+    Covers the ``-- `` separator of plain text and HTML elements whose class
+    names a signature: ``signature`` (Nextcloud Mail), ``moz-signature``,
+    ``gmail_signature``. A signature typed as ordinary text is not recognised.
+    HTML that cannot be parsed is masked whole (fail closed).
+    """
+    separator = _SIGNATURE_SEPARATOR.search(body)
+    if separator:
+        body = body[: separator.start()] + REDACTED
+    if "signature" not in body.lower():
+        return body
+    try:
+        root = lxml.html.fragment_fromstring(body, create_parent="div")
+        marked = [
+            element
+            for element in root.iterdescendants()
+            if "signature" in (element.get("class") or "").lower()
+        ]
+        if not marked:
+            return body
+        for element in marked:
+            # clear() also drops the children and attributes.
+            element.clear(keep_tail=True)
+            element.text = REDACTED
+        return (root.text or "") + "".join(
+            lxml.html.tostring(child, encoding="unicode") for child in root
+        )
+    except (LxmlError, ValueError):
+        return REDACTED

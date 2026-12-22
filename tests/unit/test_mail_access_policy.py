@@ -277,6 +277,35 @@ async def test_a_granted_message_is_returned_redacted(tools, mail, use_policy):
     assert message.from_[0].email == "me@example.org"
 
 
+@pytest.mark.parametrize("tool", ["nc_mail_get_message", "nc_mail_drafts_read"])
+@pytest.mark.parametrize("is_html", [True, False])
+async def test_a_saved_draft_reads_back_without_its_signature(
+    tools, mail, use_policy, tool, is_html
+):
+    """The signature goes into the draft, but never back to the caller."""
+    use_policy(**{**DRAFTS_ONLY, "redact_fields": "from,to"})
+    signature = "<p>Jane Doe | 0123 456</p>"
+    mail.list_accounts.return_value = [{**ACCOUNTS[0], "signature": signature}]
+    mail.save_draft.return_value = {}
+    await tools["nc_mail_save_draft"].fn(
+        1, [], "Berufsschule Fr", "Text", _ctx(), is_html=is_html
+    )
+    saved = mail.save_draft.await_args.kwargs["body"]
+    assert "Jane Doe | 0123 456" in saved
+
+    mail.get_envelope.return_value = _envelope(5, 42, "Berufsschule Fr")
+    mail.get_message.return_value = {
+        "id": 5,
+        "subject": "Berufsschule Fr",
+        "body": saved,
+        "hasHtmlBody": is_html,
+    }
+    result = await tools[tool].fn(5, _ctx())
+    assert "Text" in result.message.body
+    assert "Jane" not in result.message.body
+    assert "0123" not in result.message.body
+
+
 async def test_an_unknown_message_reads_as_not_found(tools, mail, use_policy):
     use_policy(**DRAFTS_ONLY)
     mail.get_envelope.side_effect = _http_error(403)

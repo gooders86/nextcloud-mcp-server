@@ -639,7 +639,13 @@ class CalendarClient:
             principal_url = getattr(principal, "url", None)
             if principal_url is None:
                 raise ValueError("CalDAV principal discovery returned no URL")
-            principal_id = unquote(str(principal_url).rstrip("/").split("/")[-1])
+            principal_path = urlsplit(str(principal_url)).path
+            if "/principals/" not in principal_path:
+                # An outage during discovery leaves the principal pointing at
+                # the DAV root. Caching "dav" as the user would hide every
+                # calendar until the server restarts.
+                raise ValueError("CalDAV principal discovery returned no principal")
+            principal_id = unquote(principal_path.rstrip("/").split("/")[-1])
             if principal_id:
                 self._calendar_home_url = (
                     f"{self.base_url}/remote.php/dav/calendars/{principal_id}/"
@@ -936,6 +942,13 @@ class CalendarClient:
 
         # Parse XML response
         tree = etree.fromstring(response.raw.encode("utf-8"))
+        if tree.tag != "{DAV:}multistatus":
+            # An error body has no d:response elements and would read as "no
+            # calendars", so report the failure instead.
+            raise caldav_error.PropfindError(
+                url=self._calendar_home_url,
+                reason="listing calendars returned no multistatus response",
+            )
         ns = {
             "d": "DAV:",
             "cs": "http://calendarserver.org/ns/",  # NOSONAR(S5332) XML namespace URI, never fetched

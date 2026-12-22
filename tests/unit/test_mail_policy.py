@@ -13,6 +13,7 @@ from nextcloud_mcp_server.utils.mail_policy import (
     mailbox_has_role,
     parse_mailbox_permissions,
     parse_redact_fields,
+    redact_signature,
 )
 
 pytestmark = pytest.mark.unit
@@ -300,3 +301,48 @@ def test_single_account_id_from_env_is_allowed(monkeypatch):
         monkeypatch.delenv("MAIL_ALLOWED_ACCOUNTS")
         _reload_config()
         _build_settings.cache_clear()
+
+
+# --- signature --------------------------------------------------------------
+
+SECRETS = ("Jane Doe", "jane@example.org", "0123 456")
+SIGNATURE = (
+    '<p style="margin:0;">Regards,</p><p>Jane Doe | '
+    '<a href="mailto:jane@example.org">jane@example.org</a> | 0123 456</p>'
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f'<p>Grüße: 3 &lt; 4</p><br /><div class="signature">{SIGNATURE}</div>\n',
+        f'<p>Grüße: 3 &lt; 4</p><div class="signature"><div>{SIGNATURE}</div></div>',
+        f"<p>Grüße: 3 &lt; 4</p><div class='x Signature'>{SIGNATURE}",
+        f'<p>Grüße: 3 &lt; 4</p><div class="moz-signature">{SIGNATURE}</div>',
+        "Grüße: 3 &lt; 4\n\n-- \nJane Doe\njane@example.org\n0123 456",
+        "Grüße: 3 &lt; 4\r\n\r\n--\r\nJane Doe\r\njane@example.org | 0123 456",
+    ],
+)
+def test_redacting_from_masks_the_signature(body):
+    out = _policy(redact_fields="from").redact({"body": body})["body"]
+    assert "Grüße: 3 &lt; 4" in out
+    assert REDACTED in out
+    assert not [secret for secret in SECRETS if secret in out]
+
+
+def test_text_after_the_signature_is_kept():
+    out = redact_signature(f'<div class="signature">{SIGNATURE}</div><p>quoted</p>')
+    assert out == f"<div>{REDACTED}</div><p>quoted</p>"
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["", "<p>Your signature is missing</p>", "a -- b", "| a |\n|---|\n--- x"],
+)
+def test_a_body_without_a_signature_is_unchanged(body):
+    assert redact_signature(body) == body
+
+
+def test_the_signature_stays_unless_from_is_redacted():
+    body = f'<div class="signature">{SIGNATURE}</div>'
+    assert _policy(redact_fields="to").redact({"body": body})["body"] == body
